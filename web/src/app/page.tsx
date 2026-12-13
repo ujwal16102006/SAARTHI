@@ -5,7 +5,7 @@ import { EMPTY_LIVE_CONSOLE_DATA, SAMPLE_CONSOLE_DATA } from "@/data/sampleConso
 import { formatCountStat, formatLatencySeconds, formatOffsetClock } from "@/lib/formatters";
 import { ConsoleCallItem, ConsoleViewModel } from "@/lib/types";
 
-const BACKEND_URL = process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:8000";
+export const dynamic = "force-dynamic";
 
 async function loadLiveConsoleData(): Promise<{
   view: ConsoleViewModel;
@@ -13,6 +13,7 @@ async function loadLiveConsoleData(): Promise<{
 }> {
   try {
     const cookieStore = await cookies();
+    const backendUrl = (process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
     const cookieHeader = cookieStore
       .getAll()
       .map((c) => `${c.name}=${c.value}`)
@@ -20,10 +21,10 @@ async function loadLiveConsoleData(): Promise<{
     const reqHeaders: HeadersInit = cookieHeader ? { cookie: cookieHeader } : {};
 
     const [meRes, metricsRes, callsRes, queueRes] = await Promise.all([
-      fetch(`${BACKEND_URL}/api/v1/auth/me`, { cache: "no-store", headers: reqHeaders }),
-      fetch(`${BACKEND_URL}/api/v1/calls/metrics`, { cache: "no-store", headers: reqHeaders }),
-      fetch(`${BACKEND_URL}/api/v1/calls`, { cache: "no-store", headers: reqHeaders }),
-      fetch(`${BACKEND_URL}/api/v1/queue?department=CARDIO`, { cache: "no-store", headers: reqHeaders }),
+      fetch(`${backendUrl}/api/v1/auth/me`, { cache: "no-store", headers: reqHeaders }),
+      fetch(`${backendUrl}/api/v1/calls/metrics`, { cache: "no-store", headers: reqHeaders }),
+      fetch(`${backendUrl}/api/v1/calls`, { cache: "no-store", headers: reqHeaders }),
+      fetch(`${backendUrl}/api/v1/queue?department=CARDIO`, { cache: "no-store", headers: reqHeaders }),
     ]);
 
     const user: StaffSessionInfo | null = meRes.ok ? await meRes.json() : null;
@@ -55,7 +56,7 @@ async function loadLiveConsoleData(): Promise<{
 
     const calls: ConsoleCallItem[] = await Promise.all(
       rawCalls.map(async (c) => {
-        const detailRes = await fetch(`${BACKEND_URL}/api/v1/calls/${c.id}`, {
+        const detailRes = await fetch(`${backendUrl}/api/v1/calls/${c.id}`, {
           cache: "no-store",
           headers: reqHeaders,
         });
@@ -153,7 +154,7 @@ async function loadLiveConsoleData(): Promise<{
       user: null,
       view: {
         ...EMPTY_LIVE_CONSOLE_DATA,
-        apiError: "Unable to connect to FastAPI backend on port 8008.",
+        apiError: "Unable to connect to FastAPI backend API.",
       },
     };
   }

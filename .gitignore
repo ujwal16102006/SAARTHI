@@ -12,6 +12,10 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+api/agent/
+
+# Vercel CLI
+.vercel/
 
 # Node / Next.js
 web/node_modules/

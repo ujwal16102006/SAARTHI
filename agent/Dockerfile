@@ -11,4 +11,5 @@ RUN pip install --no-cache-dir -r /srv/saarthi/agent/requirements.txt
 
 COPY agent /srv/saarthi/agent
 
-CMD ["python", "-m", "agent.voice_agent"]
+EXPOSE 8081
+CMD ["python", "-m", "agent.voice_agent", "start"]

@@ -197,9 +197,13 @@ export function SupervisorConsole({ initialData, initialUser }: SupervisorConsol
     let backoffMs = 1000;
 
     const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const defaultPort = window.location.port === "3001" ? "8008" : "8000";
+    const localBackendPort =
+      window.location.port === "3001" ? "8008" : window.location.port === "3000" ? "8000" : "";
+    const wsHost = localBackendPort
+      ? `${window.location.hostname}:${localBackendPort}`
+      : window.location.host;
     const wsUrl =
-      process.env.NEXT_PUBLIC_WS_URL || `${wsProto}//${window.location.hostname}:${defaultPort}/ws/console`;
+      process.env.NEXT_PUBLIC_WS_URL || `${wsProto}//${wsHost}/ws/console`;
 
     const connectWs = () => {
       if (disposed) return;

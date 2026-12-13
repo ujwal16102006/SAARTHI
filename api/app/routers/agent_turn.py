@@ -8,7 +8,15 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-_ROOT_DIR = str(Path(__file__).resolve().parents[3])
+def _resolve_agent_root() -> str:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "agent" / "state_machine.py").is_file():
+            return str(parent)
+    return str(here.parents[min(2, len(here.parents) - 1)])
+
+
+_ROOT_DIR = _resolve_agent_root()
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 

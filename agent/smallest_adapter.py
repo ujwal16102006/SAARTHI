@@ -15,7 +15,7 @@ SMALLEST_STT_WS_URL = "wss://api.smallest.ai/waves/v1/stt/live"
 SUPPORTED_SMALLEST_TTS_MODELS = ("lightning_v3.1_pro", "lightning_v3.1")
 SUPPORTED_SMALLEST_STT_MODELS = ("pulse",)
 
-_ROOT_DIR = Path(__file__).resolve().parents[1]
+_ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 def _resolve_smallest_env(key: str, default: str = "") -> str:

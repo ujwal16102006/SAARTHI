@@ -13,7 +13,7 @@ import httpx
 from agent.state_machine import CallSessionState
 
 logger = logging.getLogger("saarthi.llm")
-_ROOT_DIR = Path(__file__).resolve().parents[1]
+_ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 def _read_dotenv_fallback(keys: tuple[str, ...]) -> dict[str, str]:

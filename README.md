@@ -35,6 +35,7 @@ An AI-powered, voice-first multilingual hospital receptionist with intelligent a
 - [API Documentation](#api-documentation)
 - [User Roles and RBAC](#user-roles-and-rbac)
 - [Installation and Setup](#installation-and-setup)
+- [Production Deployment (Vercel Multi-Service)](#production-deployment-vercel-multi-service)
 - [Environment Variables](#environment-variables)
 - [Application Routes](#application-routes)
 - [Testing](#testing)
@@ -303,6 +304,7 @@ Saarathi/
 ├── CONTRIBUTING.md                 # Development, safety, and security guidelines
 ├── README.md                       # Project documentation
 ├── docker-compose.yml              # Postgres (pgvector:pg16), Redis 7, optional app profile
+├── vercel.json                     # Vercel multi-service config (web + api + single-domain rewrites)
 ├── files/                          # Architecture specification and UI reference assets
 │   ├── SAARTHI_ANTIGRAVITY_PROMPT.md
 │   ├── SETUP_GUIDE.md
@@ -312,6 +314,7 @@ Saarathi/
 │   ├── alembic.ini
 │   ├── pytest.ini
 │   ├── requirements.txt
+│   ├── scripts/bundle_agent.py     # Bundles shared pure-Python agent modules for Vercel Lambda builds
 │   ├── alembic/versions/           # 001 initial schema, 002 pgvector 1536, 003 notify errors
 │   └── app/
 │       ├── main.py                 # FastAPI entrypoint, /ws/console & Redis pub/sub bridge
@@ -324,6 +327,7 @@ Saarathi/
 │       └── tests/                  # Pytest unit, concurrency, privacy, RBAC & journey tests
 ├── agent/                          # LiveKit voice worker, safety engine, state machine
 │   ├── Dockerfile
+│   ├── Dockerfile.worker           # Standalone container image for external worker hosting (`context: agent/`)
 │   ├── pytest.ini
 │   ├── requirements.txt
 │   ├── rules/safety_rules.yaml     # Multilingual rules R-01 to R-09
@@ -618,14 +622,85 @@ docker compose --profile app up --build -d
 
 ---
 
+## Production Deployment (Vercel Multi-Service)
+
+SAARTHI is configured in [`vercel.json`](./vercel.json) to deploy both HTTP-facing applications together inside **one Vercel project with a single public domain**, while running the stateful real-time voice worker and managed databases cleanly outside stateless serverless execution.
+
+```mermaid
+flowchart LR
+    Browser["Patient & Staff Browsers"] -->|"HTTPS https://<app>.vercel.app"| Edge["Vercel Edge Router (vercel.json)"]
+    Edge -->|"/(.*)"| Web["services.web (Next.js 15)"]
+    Edge -->|"/api/(.*), /health, /ws/console"| API["services.api (FastAPI Serverless)"]
+    Web -.->|"Runtime SSR Binding: BACKEND_INTERNAL_URL"| API
+    Worker["External Container Host: agent/voice_agent.py (Dockerfile.worker)"] -->|"HTTPS + X-Saarthi-Service-Key (API_BASE_URL)"| Edge
+    Worker <-->|"WebRTC Audio / STT / TTS"| LiveKit["LiveKit Cloud + Sarvam / Smallest AI"]
+    Worker <-->|"Checkpoints & Mute Pub/Sub"| Redis["Managed Redis (Upstash / Redis Cloud)"]
+    API <-->|"Async SQLAlchemy NullPool + pgvector"| PG["Managed PostgreSQL + pgvector"]
+    API <-->|"Events & AI Mute Flag"| Redis
+```
+
+### 1. Three-Application Responsibilities
+
+| Folder | Vercel Target | Public Routes | Internal / Outbound Communication |
+|---|---|---|---|
+| `web/` | `services.web` (`nextjs`) | `/(.*)` (default frontend) | Server-side SSR (`src/app/page.tsx`) calls `services.api` via runtime binding `BACKEND_INTERNAL_URL`; browser calls relative `/api/v1/*` on the same domain; Edge middleware verifies `saarthi_session` via WebCrypto (`SESSION_SECRET`) or same-origin `/api/v1/auth/me`. |
+| `api/` | `services.api` (`fastapi`) | `/api/(.*)`, `/health`, `/ws/console` | Preserves incoming `/api/v1/*` paths without `/api/api` duplication; connects to external PostgreSQL (`NullPool` when `VERCEL` is set) and Redis; `scripts/bundle_agent.py` packages shared safety/state/LLM Python files cleanly at build time. |
+| `agent/` | **External Worker Container** (not in Vercel `services`) | Private (outbound only; port `8081` healthcheck) | Maintains persistent LiveKit WebRTC WebSocket connections, real-time Sarvam/Smallest audio streaming, and Redis heartbeats; calls the public API at `API_BASE_URL` with `X-Saarthi-Service-Key`. |
+
+### 2. Why `agent/` Requires an External Worker
+
+`agent/voice_agent.py` runs `livekit.agents` (`cli.run_app(WorkerOptions(...))`) with persistent WebSocket room sessions, continuous STT/TTS audio framing, and a 5-second background Redis heartbeat loop. Stateless serverless HTTP handlers cannot keep a long-lived WebRTC agent process alive between HTTP requests.
+
+- **Recommended Hosting:** Deploy `agent/` using [`agent/Dockerfile.worker`](./agent/Dockerfile.worker) (with build directory set to `agent/`) on Railway, Fly.io, Render Background Worker, or Cloud Run (`--min-instances=1`), passing `API_BASE_URL=https://<your-vercel-domain>` and matching `INTERNAL_SERVICE_KEY` / `SESSION_SECRET`.
+- **Optional Vercel Daemons (Beta):** Vercel's `daemons` container primitive (Public Beta, production deployments only, requires Active CPU opt-in on the project) can run [`agent/Dockerfile.worker`](./agent/Dockerfile.worker) directly from `root: "agent"`, but standard `services` cannot.
+
+### 3. External PostgreSQL (`pgvector`) and Redis Setup
+
+Vercel does not host PostgreSQL (`pgvector`) or Redis automatically. Provision managed services before deploying:
+
+1. **PostgreSQL + pgvector** (Neon, Supabase, or Railway Postgres with `vector` extension enabled).
+   - `api/app/core/database.py` automatically normalizes `postgres://` / `postgresql://` URLs to `postgresql+asyncpg://`, maps `sslmode=require` query parameters to `asyncpg` TLS arguments, and switches to `NullPool` on Vercel (`VERCEL=1`) to prevent connection exhaustion.
+2. **Managed Redis** (Upstash Redis TLS `rediss://...` or Redis Cloud) for `REDIS_URL`.
+3. **Run Schema Migrations & Seed Once Locally Against Production DB:**
+   ```bash
+   cd api
+   DATABASE_URL="postgresql+asyncpg://..." alembic upgrade head
+   PYTHONPATH=..:. DATABASE_URL="postgresql+asyncpg://..." python -m app.seed
+   ```
+
+### 4. Vercel Project Environment & Deploy Steps
+
+1. Import the repository into Vercel with **Root Directory left empty** (`vercel.json` at repo root configures both services).
+2. Add environment variables in **Vercel Project Settings** (keeping secrets strictly non-`NEXT_PUBLIC_*`):
+   - `APP_ENV=production` and `ALLOW_DEMO_LOGIN=false`
+   - `DATABASE_URL`, `REDIS_URL`, `SESSION_SECRET`, `INTERNAL_SERVICE_KEY`
+   - `CONSOLE_USER`, `CONSOLE_PASSWORD` (`pbkdf2_sha256$...` recommended), `RECEPTIONIST_USER`, `RECEPTIONIST_PASSWORD`, `NURSE_USER`, `NURSE_PASSWORD`
+   - `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`
+   - `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`
+   - `VOICE_PROVIDER`, `SARVAM_API_KEY`, `SMALLEST_API_KEY`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM`
+   - Optional: `CORS_ORIGINS` (Vercel `VERCEL_URL` and `VERCEL_PROJECT_PRODUCTION_URL` are automatically allowed)
+3. Deploy the Vercel project (`vercel --prod` or Git push integration), then copy the public domain into `API_BASE_URL` on your external `agent/` worker container.
+4. Set `SESSION_SECRET` identically on both Vercel (`web`/`api`) and the worker so Edge Middleware verifies cookies via WebCrypto without extra hops and avoids Vercel Deployment Protection conflicts.
+
+### 5. Platform Limitations on Serverless Vercel
+
+- **WebSockets (`/ws/console`):** Vercel Functions cannot hold long-lived WebSocket connections indefinitely across serverless timeouts. [`SupervisorConsole.tsx`](./web/src/components/console/SupervisorConsole.tsx) automatically connects via `window.location.host` (`wss://<domain>/ws/console`) and seamlessly falls back to 5-second HTTP polling on `/api/v1/ops/live` unless `NEXT_PUBLIC_WS_URL` targets an external stateful FastAPI instance.
+- **Cold Starts & Edge Fallback:** Set `SESSION_SECRET` in Vercel environment variables so Edge Middleware verifies `saarthi_session` locally instead of issuing an extra same-origin `/api/v1/auth/me` subrequest.
+
+---
+
 ## Environment Variables
 
 Configure all values locally in `.env`. Never commit `.env` or substitute real credentials into `.env.example`.
 
 | Variable | Purpose | Required |
 |---|---|---|
-| `DATABASE_URL` | Async PostgreSQL (`postgresql+asyncpg://user:your_database_password@127.0.0.1:5433/saarthi`) | Yes |
-| `REDIS_URL` | Redis URL (`redis://127.0.0.1:6379/0`) for WS pub/sub and mute state | Yes |
+| `DATABASE_URL` | Async PostgreSQL (`postgresql+asyncpg://...` or hosted `postgres://...?sslmode=require`) | Yes |
+| `REDIS_URL` | Redis URL (`redis://127.0.0.1:6379/0` or TLS `rediss://...`) for WS pub/sub and mute state | Yes |
+| `API_BASE_URL` | FastAPI base URL used by `agent/` worker (set to public Vercel URL in prod) | Yes |
+| `BACKEND_INTERNAL_URL` | Local Next.js SSR/proxy target; auto-injected on Vercel via `vercel.json` binding | Local Dev / Auto on Vercel |
+| `CORS_ORIGINS` | Comma-separated extra allowed browser origins (Vercel URLs are auto-allowed) | Optional |
+| `NEXT_PUBLIC_WS_URL` | Optional custom WebSocket server URL overriding same-origin `/ws/console` | Optional |
 | `LIVEKIT_URL` | LiveKit WebSocket server URL (`wss://your-project.livekit.cloud`) | For Live Voice |
 | `LIVEKIT_API_KEY` | LiveKit API key (`your_livekit_api_key`) | For Live Voice |
 | `LIVEKIT_API_SECRET` | LiveKit API secret (`your_livekit_api_secret`) for JWT minting | For Live Voice |

@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import Any, Callable
 
 from fastapi import Cookie, Header, HTTPException, status
-from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from itsdangerous import BadSignature, Serializer, SignatureExpired, URLSafeTimedSerializer, base64_encode
 
 from app.core.config import get_settings
 
@@ -63,9 +63,16 @@ ROLE_PERMISSIONS: dict[str, list[str]] = {
 }
 
 
+class _UncompressedTimedSerializer(URLSafeTimedSerializer):
+    """Emit uncompressed base64url JSON payloads so Edge WebCrypto verifies without zlib."""
+
+    def dump_payload(self, obj: Any) -> bytes:
+        return base64_encode(Serializer.dump_payload(self, obj))
+
+
 def _serializer() -> URLSafeTimedSerializer:
     settings = get_settings()
-    return URLSafeTimedSerializer(settings.SESSION_SECRET, salt="saarthi-console-auth")
+    return _UncompressedTimedSerializer(settings.SESSION_SECRET, salt="saarthi-console-auth")
 
 
 _PBKDF2_ITERATIONS = 210_000

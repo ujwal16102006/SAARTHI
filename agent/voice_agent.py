@@ -38,7 +38,7 @@ def load_root_dotenv() -> None:
     """Load unset variables from root .env when running python -m agent.voice_agent standalone."""
     from pathlib import Path
 
-    env_path = Path(__file__).resolve().parents[1] / ".env"
+    env_path = Path(__file__).resolve().parent.parent / ".env"
     if not env_path.exists():
         return
     for raw in env_path.read_text(encoding="utf-8").splitlines():

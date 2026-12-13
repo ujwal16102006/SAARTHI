@@ -4,7 +4,15 @@ from functools import lru_cache
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ROOT_DIR = Path(__file__).resolve().parents[3]
+def _find_root_dir() -> Path:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / ".env").is_file() or (parent / "vercel.json").is_file():
+            return parent
+    return here.parents[min(2, len(here.parents) - 1)]
+
+
+ROOT_DIR = _find_root_dir()
 
 
 class Settings(BaseSettings):
@@ -72,14 +80,53 @@ class Settings(BaseSettings):
     HOSPITAL_TIMEZONE: str = "Asia/Kolkata"
     APP_ENV: str = "development"
     ALLOW_DEMO_LOGIN: bool = True
+    CORS_ORIGINS: str = ""
+    VERCEL: str = ""
+    VERCEL_ENV: str = ""
+    VERCEL_URL: str = ""
+    VERCEL_PROJECT_PRODUCTION_URL: str = ""
+
+    @property
+    def is_vercel(self) -> bool:
+        return bool(self.VERCEL.strip())
+
+    @property
+    def is_production(self) -> bool:
+        return (
+            self.APP_ENV.strip().lower() in {"prod", "production"}
+            or self.VERCEL_ENV.strip().lower() == "production"
+        )
 
     @property
     def is_demo_login_enabled(self) -> bool:
         """Allow quick-fill demo credentials ONLY in non-production local/demo environments."""
+        if self.is_production:
+            return False
         return bool(
             self.ALLOW_DEMO_LOGIN
             and self.APP_ENV.strip().lower() in {"development", "local", "demo", "test"}
         )
+
+    @property
+    def allowed_cors_origins(self) -> list[str]:
+        origins: list[str] = [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+        ]
+        for raw in self.CORS_ORIGINS.split(","):
+            cleaned = raw.strip().rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+        for vercel_host in (self.VERCEL_URL.strip(), self.VERCEL_PROJECT_PRODUCTION_URL.strip()):
+            if not vercel_host:
+                continue
+            origin = vercel_host if vercel_host.startswith("http") else f"https://{vercel_host}"
+            origin = origin.rstrip("/")
+            if origin not in origins:
+                origins.append(origin)
+        return origins
 
     @property
     def effective_llm_api_key(self) -> str:
@@ -104,7 +151,14 @@ class Settings(BaseSettings):
     @property
     def sync_database_url(self) -> str:
         """Return psycopg-compatible sync URL for Alembic."""
-        return self.DATABASE_URL.replace("postgresql+asyncpg://", "postgresql+psycopg://")
+        url = self.DATABASE_URL
+        if url.startswith("postgres://"):
+            url = "postgresql+psycopg://" + url[len("postgres://") :]
+        elif url.startswith("postgresql://"):
+            url = "postgresql+psycopg://" + url[len("postgresql://") :]
+        else:
+            url = url.replace("postgresql+asyncpg://", "postgresql+psycopg://")
+        return url
 
     @property
     def twilio_whatsapp_configured(self) -> bool:

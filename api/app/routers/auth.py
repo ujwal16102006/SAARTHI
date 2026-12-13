@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.core.config import get_settings
 from app.core.security import (
@@ -17,8 +17,14 @@ from app.schemas.hospital import AuthUserOut, DemoAccountOut, DemoAccountsRespon
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
+def _use_secure_cookie(request: Request) -> bool:
+    settings = get_settings()
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return bool(settings.is_production or request.url.scheme == "https" or forwarded_proto == "https")
+
+
 @router.post("/login", response_model=AuthUserOut)
-async def login(req: LoginRequest, response: Response):
+async def login(req: LoginRequest, request: Request, response: Response):
     auth_res = authenticate_staff(req.username.strip(), req.password)
     if auth_res is None:
         raise HTTPException(
@@ -32,6 +38,7 @@ async def login(req: LoginRequest, response: Response):
         value=token,
         httponly=True,
         samesite="lax",
+        secure=_use_secure_cookie(request),
         max_age=SESSION_MAX_AGE_SEC,
         path="/",
     )
@@ -44,8 +51,13 @@ async def login(req: LoginRequest, response: Response):
 
 
 @router.post("/logout")
-async def logout(response: Response):
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+async def logout(request: Request, response: Response):
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        samesite="lax",
+        secure=_use_secure_cookie(request),
+    )
     return {"ok": True}
 
 
