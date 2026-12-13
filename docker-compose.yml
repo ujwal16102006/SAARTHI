@@ -1,0 +1,84 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: saarthi-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-saarthi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-saarthi_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-saarthi}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - saarthi_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-saarthi} -d ${POSTGRES_DB:-saarthi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: saarthi-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - saarthi_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    container_name: saarthi-api
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-saarthi}:${POSTGRES_PASSWORD:-saarthi_dev_pass}@postgres:5432/${POSTGRES_DB:-saarthi}
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  agent:
+    build:
+      context: .
+      dockerfile: agent/Dockerfile
+    container_name: saarthi-agent
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      API_BASE_URL: http://api:8000
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - api
+      - redis
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    container_name: saarthi-web
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      BACKEND_INTERNAL_URL: http://api:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
+volumes:
+  saarthi_pgdata:
+  saarthi_redisdata:

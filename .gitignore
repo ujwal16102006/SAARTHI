@@ -1,0 +1,32 @@
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / Next.js
+web/node_modules/
+web/.next/
+web/out/
+web/playwright-report/
+web/test-results/
+*.tsbuildinfo
+
+# Local data / logs / OS
+*.log
+*.bak
+*.tmp
+*.dump
+*.sqlite
+*.db
+.DS_Store
+Thumbs.db
