@@ -2,22 +2,35 @@
 .env
 .env.*
 !.env.example
+!.env.sample
+
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.sample
 
 # Python
 .venv/
 venv/
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
 .pytest_cache/
+.mypy_cache/
 .coverage
+coverage/
 htmlcov/
+dist/
+build/
 api/agent/
 
 # Vercel CLI
 .vercel/
 
 # Node / Next.js
+node_modules/
+.next/
 web/node_modules/
 web/.next/
 web/out/
