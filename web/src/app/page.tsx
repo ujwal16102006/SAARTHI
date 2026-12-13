@@ -3,6 +3,7 @@ import { StaffSessionInfo } from "@/components/console/StaffNavBar";
 import { SupervisorConsole } from "@/components/console/SupervisorConsole";
 import { EMPTY_LIVE_CONSOLE_DATA, SAMPLE_CONSOLE_DATA } from "@/data/sampleConsoleData";
 import { formatCountStat, formatLatencySeconds, formatOffsetClock } from "@/lib/formatters";
+import { enforceStaffRoute } from "@/lib/serverAuth";
 import { ConsoleCallItem, ConsoleViewModel } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -168,11 +169,16 @@ export default async function ConsolePage({
   const params = await searchParams;
   const isSample = params?.sample === "1";
 
-  // SAMPLE mode strictly uses static fixture data and never hits real patient records
-  if (isSample) {
+  const verifiedUser = await enforceStaffRoute({
+    pathname: "/",
+    search: isSample ? "?sample=1" : "",
+  });
+
+  // SAMPLE mode strictly uses static fixture data in non-production environments
+  if (isSample && !verifiedUser) {
     return <SupervisorConsole initialData={SAMPLE_CONSOLE_DATA} />;
   }
 
   const { view, user } = await loadLiveConsoleData();
-  return <SupervisorConsole initialData={view} initialUser={user} />;
+  return <SupervisorConsole initialData={view} initialUser={user ?? verifiedUser} />;
 }

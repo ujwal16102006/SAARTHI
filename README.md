@@ -110,7 +110,7 @@ SAARTHI solves these operational challenges through a guarded hybrid architectur
 ```mermaid
 flowchart LR
     Patient["Patient Browser (/call)"] <-->|WebRTC Audio| LiveKit["LiveKit Cloud Room"]
-    Patient -->|HTTP Turns and Booking| NextJS["Next.js 15 Frontend and Middleware"]
+    Patient -->|HTTP Turns and Booking| NextJS["Next.js 15 Frontend (Node.js SSR & Guards)"]
 
     LiveKit <-->|Audio Stream| Worker["LiveKit Voice Worker (agent/)"]
     Worker -->|STT| STT["Sarvam saaras:v4 / Smallest Pulse"]
@@ -350,11 +350,10 @@ Saarathi/
     ├── tailwind.config.ts
     ├── vitest.config.ts
     └── src/
-        ├── middleware.ts           # Host-preserving session and role route protection
-        ├── app/                    # App Router pages: /, /login, /call, /reception, /nurse, /audit
+        ├── app/                    # App Router pages & Node.js server auth guards: /, /login, /call, /reception, /nurse, /audit
         ├── components/console/     # SupervisorConsole, LiveCallsPanel, JourneyTranscriptPanel, etc.
         ├── data/                   # Static local preview dataset (?sample=1)
-        ├── lib/                    # LiveKit hook, types, formatters, stage mapping
+        ├── lib/                    # serverAuth (Node.js RBAC guard), LiveKit hook, types, formatters
         └── __tests__/              # Vitest unit specs & Playwright E2E suites
 ```
 
@@ -470,7 +469,7 @@ Interactive Swagger UI is served at `/docs` and ReDoc at `/redoc`.
 
 ## User Roles and RBAC
 
-Session cookies (`saarthi_session`) are HMAC-signed with `itsdangerous` (`HttpOnly`, `SameSite=Lax`, 8-hour expiry) and verified by both Next.js Edge Middleware (`web/src/middleware.ts`) and FastAPI RBAC dependencies (`api/app/core/security.py`). Passwords validate through `PBKDF2-HMAC-SHA256` (`210,000` iterations) with constant-time comparison (`hmac.compare_digest`).
+Session cookies (`saarthi_session`) are HMAC-signed with `itsdangerous` (`HttpOnly`, `SameSite=Lax`, 8-hour expiry) and verified in standard Node.js runtime by both Next.js Server Component guards (`web/src/lib/serverAuth.ts`) and FastAPI RBAC dependencies (`api/app/core/security.py`). Passwords validate through `PBKDF2-HMAC-SHA256` (`210,000` iterations) with constant-time comparison (`hmac.compare_digest`).
 
 | Role | Permissions | Dashboard |
 |---|---|---|
@@ -643,7 +642,7 @@ flowchart LR
 
 | Folder | Vercel Target | Public Routes | Internal / Outbound Communication |
 |---|---|---|---|
-| `web/` | `services.web` (`nextjs`) | `/(.*)` (default frontend) | Server-side SSR (`src/app/page.tsx`) calls `services.api` via runtime binding `BACKEND_INTERNAL_URL`; browser calls relative `/api/v1/*` on the same domain; Edge middleware verifies `saarthi_session` via WebCrypto (`SESSION_SECRET`) or same-origin `/api/v1/auth/me`. |
+| `web/` | `services.web` (`nextjs`) | `/(.*)` (default frontend) | Runs purely in Node.js runtime (zero Edge Functions / middleware) for Vercel Services compatibility; protected App Router pages enforce `serverAuth.ts` HMAC-SHA1/zlib cookie + RBAC checks, and `src/app/page.tsx` calls `services.api` via runtime binding `BACKEND_INTERNAL_URL`. |
 | `api/` | `services.api` (`fastapi`) | `/api/(.*)`, `/health`, `/ws/console` | Preserves incoming `/api/v1/*` paths without `/api/api` duplication; connects to external PostgreSQL (`NullPool` when `VERCEL` is set) and Redis; `scripts/bundle_agent.py` packages shared safety/state/LLM Python files cleanly at build time. |
 | `agent/` | **External Worker Container** (not in Vercel `services`) | Private (outbound only; port `8081` healthcheck) | Maintains persistent LiveKit WebRTC WebSocket connections, real-time Sarvam/Smallest audio streaming, and Redis heartbeats; calls the public API at `API_BASE_URL` with `X-Saarthi-Service-Key`. |
 
@@ -680,12 +679,12 @@ Vercel does not host PostgreSQL (`pgvector`) or Redis automatically. Provision m
    - `VOICE_PROVIDER`, `SARVAM_API_KEY`, `SMALLEST_API_KEY`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM`
    - Optional: `CORS_ORIGINS` (Vercel `VERCEL_URL` and `VERCEL_PROJECT_PRODUCTION_URL` are automatically allowed)
 3. Deploy the Vercel project (`vercel --prod` or Git push integration), then copy the public domain into `API_BASE_URL` on your external `agent/` worker container.
-4. Set `SESSION_SECRET` identically on both Vercel (`web`/`api`) and the worker so Edge Middleware verifies cookies via WebCrypto without extra hops and avoids Vercel Deployment Protection conflicts.
+4. Set `SESSION_SECRET` identically on both Vercel (`web`/`api`) and the worker so Node.js server route guards (`web/src/lib/serverAuth.ts`) verify signed cookies directly via HMAC-SHA1 without extra hops or Edge runtime incompatibility.
 
 ### 5. Platform Limitations on Serverless Vercel
 
 - **WebSockets (`/ws/console`):** Vercel Functions cannot hold long-lived WebSocket connections indefinitely across serverless timeouts. [`SupervisorConsole.tsx`](./web/src/components/console/SupervisorConsole.tsx) automatically connects via `window.location.host` (`wss://<domain>/ws/console`) and seamlessly falls back to 5-second HTTP polling on `/api/v1/ops/live` unless `NEXT_PUBLIC_WS_URL` targets an external stateful FastAPI instance.
-- **Cold Starts & Edge Fallback:** Set `SESSION_SECRET` in Vercel environment variables so Edge Middleware verifies `saarthi_session` locally instead of issuing an extra same-origin `/api/v1/auth/me` subrequest.
+- **No Edge Middleware in Vercel Services:** Vercel Services rejects Next.js Edge Runtime / Edge Middleware outputs (`src/middleware`). SAARTHI enforces authentication, RBAC, and `/?sample=1` guardrails inside Node.js App Router Server Components (`src/lib/serverAuth.ts`) paired with security headers in [`next.config.ts`](./web/next.config.ts).
 
 ---
 

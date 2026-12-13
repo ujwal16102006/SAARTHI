@@ -53,6 +53,10 @@ def test_vercel_json_multi_service_structure_and_security():
     assert "sk-" not in raw_text
     assert "DATABASE_URL" not in raw_text
 
+    # Vercel Services forbids Edge Runtime / Edge Middleware outputs inside a service tree
+    assert not (ROOT_DIR / "web" / "src" / "middleware.ts").exists()
+    assert not (ROOT_DIR / "web" / "middleware.ts").exists()
+
 
 def test_bundle_agent_creates_self_contained_lambda_package(tmp_path: Path):
     bundle_script = API_DIR / "scripts" / "bundle_agent.py"

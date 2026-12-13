@@ -1,9 +1,28 @@
 // @vitest-environment node
 import crypto from "node:crypto";
 import zlib from "node:zlib";
-import { describe, expect, it, vi } from "vitest";
-import { NextRequest } from "next/server";
-import { middleware } from "@/middleware";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  enforceStaffRoute,
+  evaluateStaffRouteAccess,
+  resolveStaffSession,
+  verifySignedSessionCookieNode,
+} from "@/lib/serverAuth";
+
+const mockCookieGet = vi.fn();
+const mockHeadersGet = vi.fn();
+const mockRedirect = vi.fn((url: string) => {
+  throw new Error(`NEXT_REDIRECT:${url}`);
+});
+
+vi.mock("next/headers", () => ({
+  cookies: vi.fn(async () => ({ get: mockCookieGet })),
+  headers: vi.fn(async () => ({ get: mockHeadersGet })),
+}));
+
+vi.mock("next/navigation", () => ({
+  redirect: (url: string) => mockRedirect(url),
+}));
 
 function toBase64Url(buf: Buffer): string {
   return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -22,7 +41,6 @@ function signItsDangerousSession(
   const tsSec = Math.floor(Date.now() / 1000) + tsOffsetSec;
   const tsBuf = Buffer.alloc(6);
   tsBuf.writeUIntBE(tsSec, 0, 6);
-  // Trim leading zero bytes to match itsdangerous compact big-endian encoding
   let firstNonZero = 0;
   while (firstNonZero < tsBuf.length - 1 && tsBuf[firstNonZero] === 0) {
     firstNonZero += 1;
@@ -34,41 +52,116 @@ function signItsDangerousSession(
   return `${signedInput}.${sig}`;
 }
 
-describe("Authentication middleware policy", () => {
-  it("allows /?sample=1 in non-production development mode without cookie", async () => {
-    vi.stubEnv("NODE_ENV", "development");
-    const req = new NextRequest("http://localhost:3000/?sample=1");
-    const res = await middleware(req);
-    expect(res.status).toBe(200);
-    expect(res.headers.get("location")).toBeNull();
+function makeHeaders(map: Record<string, string>) {
+  return {
+    get: (name: string) => map[name.toLowerCase()] ?? map[name] ?? null,
+  };
+}
+
+describe("Node.js server authentication and RBAC guard (Vercel Services compatible)", () => {
+  afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
   });
 
-  it("blocks /?sample=1 in production mode when unauthenticated (never allow bypass in prod)", async () => {
-    vi.stubEnv("NODE_ENV", "production");
-    const req = new NextRequest("http://localhost:3000/?sample=1");
-    const res = await middleware(req);
-    expect(res.status).toBe(307);
-    expect(res.headers.get("location")).toContain("/login");
-    vi.unstubAllEnvs();
+  it("allows /?sample=1 in non-production development mode without cookie", () => {
+    const decision = evaluateStaffRouteAccess({
+      pathname: "/",
+      search: "?sample=1",
+      session: { authenticated: false, reason: "missing" },
+      headersLike: makeHeaders({ host: "localhost:3000" }),
+      isProduction: false,
+    });
+    expect(decision.action).toBe("allow");
   });
 
-  it("redirects unauthenticated LIVE /, /reception, /nurse, and /audit to /login", async () => {
-    vi.stubEnv("NODE_ENV", "development");
-    for (const path of ["/", "/reception", "/nurse", "/audit"]) {
-      const req = new NextRequest(`http://localhost:3000${path}`);
-      const res = await middleware(req);
-      expect(res.status).toBe(307);
-      expect(res.headers.get("location")).toContain("/login");
+  it("blocks /?sample=1 in production mode when unauthenticated (never allow bypass in prod)", () => {
+    const decision = evaluateStaffRouteAccess({
+      pathname: "/",
+      search: "?sample=1",
+      session: { authenticated: false, reason: "missing" },
+      headersLike: makeHeaders({ host: "saarthi-demo.vercel.app", "x-forwarded-proto": "https" }),
+      isProduction: true,
+    });
+    expect(decision.action).toBe("redirect");
+    if (decision.action === "redirect") {
+      expect(decision.target).toBe("/login?next=%2F%3Fsample%3D1");
     }
-    vi.unstubAllEnvs();
   });
 
-  it("enforces RBAC route redirects for authenticated receptionist and nurse roles via same-origin auth fallback", async () => {
-    vi.stubEnv("NODE_ENV", "development");
+  it("redirects unauthenticated LIVE /, /reception, /nurse, and /audit to /login", () => {
+    for (const path of ["/", "/reception", "/nurse", "/audit"]) {
+      const decision = evaluateStaffRouteAccess({
+        pathname: path,
+        session: { authenticated: false, reason: "missing" },
+        headersLike: makeHeaders({ host: "127.0.0.1:3001" }),
+        isProduction: false,
+      });
+      expect(decision.action).toBe("redirect");
+      if (decision.action === "redirect") {
+        expect(decision.target).toContain("/login?next=");
+        expect(decision.absoluteTarget).toMatch(/^http:\/\/127\.0\.0\.1:3001\/login/);
+      }
+    }
+  });
 
+  it("verifies both uncompressed and legacy compressed itsdangerous cookies in Node.js without backend fetch", async () => {
+    vi.stubEnv("SESSION_SECRET", "unit-test-session-secret");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const uncompressedTok = signItsDangerousSession(
+      { sub: "supervisor", role: "supervisor" },
+      "unit-test-session-secret",
+      0,
+      false,
+    );
+    const supSession = await resolveStaffSession({
+      headersLike: makeHeaders({ host: "saarthi-demo.vercel.app" }),
+      cookieValue: uncompressedTok,
+    });
+    expect(supSession).toEqual({
+      authenticated: true,
+      user: { username: "supervisor", role: "supervisor" },
+    });
+
+    const legacyCompressedTok = signItsDangerousSession(
+      { sub: "nurse", role: "nurse" },
+      "unit-test-session-secret",
+      0,
+      true,
+    );
+    const nurseSession = await resolveStaffSession({
+      headersLike: makeHeaders({ host: "saarthi-demo.vercel.app" }),
+      cookieValue: legacyCompressedTok,
+    });
+    expect(nurseSession).toEqual({
+      authenticated: true,
+      user: { username: "nurse", role: "nurse" },
+    });
+
+    const expiredTok = signItsDangerousSession(
+      { sub: "supervisor", role: "supervisor" },
+      "unit-test-session-secret",
+      -(9 * 3600),
+      false,
+    );
+    const expiredSession = await resolveStaffSession({
+      headersLike: makeHeaders({ host: "saarthi-demo.vercel.app" }),
+      cookieValue: expiredTok,
+    });
+    expect(expiredSession).toEqual({ authenticated: false, reason: "expired" });
+
+    expect(verifySignedSessionCookieNode("tampered.token.sig", "unit-test-session-secret")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("falls back to BACKEND_INTERNAL_URL or same-origin host auth check when SESSION_SECRET is unset", async () => {
+    vi.stubEnv("SESSION_SECRET", "");
+    vi.stubEnv("BACKEND_INTERNAL_URL", "");
     const fetchMock = vi.fn().mockImplementation(async (url, init?: RequestInit) => {
-      expect(String(url)).toMatch(/^http:\/\/(localhost:3000|127\.0\.0\.1:3001)\/api\/v1\/auth\/me$/);
+      expect(String(url)).toBe("http://127.0.0.1:3001/api/v1/auth/me");
       const cookie = String((init?.headers as Record<string, string>)?.cookie || "");
       const role = cookie.includes("rec") ? "receptionist" : "nurse";
       return new Response(JSON.stringify({ username: role, role }), {
@@ -76,105 +169,82 @@ describe("Authentication middleware policy", () => {
         headers: { "Content-Type": "application/json" },
       });
     });
-    vi.stubGlobal("fetch", fetchMock);
 
-    const recOnNurse = await middleware(
-      new NextRequest("http://localhost:3000/nurse", { headers: { cookie: "saarthi_session=rec" } }),
-    );
-    expect(recOnNurse.status).toBe(307);
-    expect(recOnNurse.headers.get("location")).toContain("/reception");
+    const nurseSession = await resolveStaffSession({
+      headersLike: makeHeaders({ host: "127.0.0.1:3001" }),
+      cookieValue: "nurse-tok",
+      fetchFn: fetchMock,
+    });
+    const nurseOnReception = evaluateStaffRouteAccess({
+      pathname: "/reception",
+      session: nurseSession,
+      headersLike: makeHeaders({ host: "127.0.0.1:3001" }),
+      isProduction: false,
+    });
+    expect(nurseOnReception).toEqual({
+      action: "redirect",
+      target: "/nurse",
+      absoluteTarget: "http://127.0.0.1:3001/nurse",
+    });
 
-    const nurseOnReception = await middleware(
-      new NextRequest("http://localhost:3000/reception", { headers: { cookie: "saarthi_session=nurse" } }),
-    );
-    expect(nurseOnReception.status).toBe(307);
-    expect(nurseOnReception.headers.get("location")).toContain("/nurse");
+    const recSession = await resolveStaffSession({
+      headersLike: makeHeaders({ host: "127.0.0.1:3001" }),
+      cookieValue: "rec-tok",
+      fetchFn: fetchMock,
+    });
+    const recOnNurse = evaluateStaffRouteAccess({
+      pathname: "/nurse",
+      session: recSession,
+      headersLike: makeHeaders({ host: "127.0.0.1:3001" }),
+      isProduction: false,
+    });
+    expect(recOnNurse).toEqual({
+      action: "redirect",
+      target: "/reception",
+      absoluteTarget: "http://127.0.0.1:3001/reception",
+    });
 
-    const nurseOnAudit = await middleware(
-      new NextRequest("http://localhost:3000/audit", { headers: { cookie: "saarthi_session=nurse" } }),
-    );
-    expect(nurseOnAudit.status).toBe(200);
-
-    // Must preserve 127.0.0.1 host instead of rewriting to localhost
-    const nurseOn127 = await middleware(
-      new NextRequest("http://127.0.0.1:3001/reception", {
-        headers: { cookie: "saarthi_session=nurse", host: "127.0.0.1:3001" },
-      }),
-    );
-    expect(nurseOn127.status).toBe(307);
-    expect(nurseOn127.headers.get("location")).toBe("http://127.0.0.1:3001/nurse");
-    expect(nurseOn127.headers.get("location")).not.toContain("localhost");
-
-    vi.unstubAllGlobals();
-    vi.unstubAllEnvs();
+    const nurseOnAudit = evaluateStaffRouteAccess({
+      pathname: "/audit",
+      session: nurseSession,
+      headersLike: makeHeaders({ host: "127.0.0.1:3001" }),
+      isProduction: false,
+    });
+    expect(nurseOnAudit.action).toBe("allow");
   });
 
-  it("verifies signed session cookies directly in Edge middleware without network fetch when SESSION_SECRET is set", async () => {
+  it("enforces Server Component redirects via enforceStaffRoute without Edge runtime", async () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("SESSION_SECRET", "unit-test-session-secret");
 
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    mockHeadersGet.mockImplementation((k: string) =>
+      k.toLowerCase() === "host" ? "saarthi-demo.vercel.app" : null,
+    );
+    mockCookieGet.mockReturnValue(undefined);
 
-    const validSupToken = signItsDangerousSession(
-      { sub: "supervisor", role: "supervisor" },
+    await expect(enforceStaffRoute({ pathname: "/reception" })).rejects.toThrow(
+      "NEXT_REDIRECT:/login?next=%2Freception",
+    );
+
+    const recToken = signItsDangerousSession(
+      { sub: "receptionist", role: "receptionist" },
       "unit-test-session-secret",
-      0,
-      false,
     );
-    const okRes = await middleware(
-      new NextRequest("https://saarthi-demo.vercel.app/", {
-        headers: { cookie: `saarthi_session=${validSupToken}`, host: "saarthi-demo.vercel.app" },
-      }),
-    );
-    expect(okRes.status).toBe(200);
-    expect(fetchMock).not.toHaveBeenCalled();
+    mockCookieGet.mockReturnValue({ value: recToken });
 
-    const compressedNurseToken = signItsDangerousSession(
-      { sub: "nurse", role: "nurse" },
-      "unit-test-session-secret",
-      0,
-      true,
-    );
-    const fallbackFetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ username: "nurse", role: "nurse" }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
-    vi.stubGlobal("fetch", fallbackFetchMock);
-    const compressedOk = await middleware(
-      new NextRequest("https://saarthi-demo.vercel.app/nurse", {
-        headers: { cookie: `saarthi_session=${compressedNurseToken}`, host: "saarthi-demo.vercel.app" },
-      }),
-    );
-    expect(compressedOk.status).toBe(200);
-    expect(fallbackFetchMock).toHaveBeenCalledTimes(1);
+    await expect(enforceStaffRoute({ pathname: "/nurse" })).rejects.toThrow("NEXT_REDIRECT:/reception");
 
-    vi.stubGlobal("fetch", fetchMock);
-
-    const expiredToken = signItsDangerousSession(
-      { sub: "supervisor", role: "supervisor" },
-      "unit-test-session-secret",
-      -(9 * 3600),
-    );
-    const expiredRes = await middleware(
-      new NextRequest("https://saarthi-demo.vercel.app/", {
-        headers: { cookie: `saarthi_session=${expiredToken}`, host: "saarthi-demo.vercel.app" },
-      }),
-    );
-    expect(expiredRes.status).toBe(307);
-    expect(expiredRes.headers.get("location")).toContain("reason=expired");
-
-    vi.unstubAllGlobals();
-    vi.unstubAllEnvs();
+    const user = await enforceStaffRoute({ pathname: "/reception" });
+    expect(user).toEqual({ username: "receptionist", role: "receptionist" });
   });
 
-  it("allows patient /call route without supervisor login", async () => {
-    vi.stubEnv("NODE_ENV", "production");
-    const req = new NextRequest("http://localhost:3000/call");
-    const res = await middleware(req);
-    expect(res.status).toBe(200);
-    vi.unstubAllEnvs();
+  it("allows patient /call route without authentication", () => {
+    const decision = evaluateStaffRouteAccess({
+      pathname: "/call",
+      session: { authenticated: false, reason: "missing" },
+      headersLike: makeHeaders({ host: "saarthi-demo.vercel.app" }),
+      isProduction: true,
+    });
+    expect(decision.action).toBe("allow");
   });
 });
